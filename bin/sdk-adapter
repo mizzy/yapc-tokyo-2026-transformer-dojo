@@ -1,0 +1,68 @@
+#!/usr/bin/env perl
+# Command protocol of `check.py sdk`: read the case array on stdin,
+# write one JSON result array on stdout.
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+use File::Temp qw(tempdir);
+use JSON::PP;
+use Dojo;
+
+my %FIXTURE = ( analytic => 'native-fixture.safetensors', nonzero => 'native-nonzero-fixture.safetensors' );
+
+my $json  = JSON::PP->new->canonical;
+my $cases = $json->decode( do { local $/; <STDIN> } );
+my $dir   = dirname( $ENV{DOJO_CASES} // die "DOJO_CASES is not set\n" );
+my $tmp   = tempdir( CLEANUP => 1 );
+
+my @results;
+for my $case (@$cases) {
+    my $fixture = $FIXTURE{ $case->{fixture} // 'analytic' } // die "unknown fixture $case->{fixture}\n";
+    copy( "$dir/$fixture", "$tmp/model.safetensors" ) or die "copy: $!\n";
+    my $model = Dojo->load("$tmp/model.safetensors");
+    invoke( $model, $_ ) for @{ $case->{setup} // [] };
+
+    my %result = ( id => $case->{id} );
+    my $actual = eval { invoke( $model, $case ) };
+    if ( my $e = $@ ) {
+        $result{error} = ref $e && $e->isa('Dojo::Error')
+          ? { category => $e->category, message => $e->message }
+          : { category => 'Error', message => "$e" };
+    }
+    else { $result{actual} = $actual }
+
+    if ( exists $result{actual} && $case->{after} ) {
+        my %a = ( result => $result{actual} );
+        if ( ( $case->{scenario} // '' ) eq 'abort_boundary' ) {
+            $model->save( "$tmp/abort.safetensors", training => 1 );
+            $a{idle} = JSON::PP::true;
+        }
+        $a{after} = [ map { invoke( $model, $_ ) } @{ $case->{after} } ];
+        $result{actual} = \%a;
+    }
+    $model->close;
+    push @results, \%result;
+}
+print $json->encode( \@results ), "\n";
+
+sub invoke {
+    my ( $model, $step ) = @_;
+    my $name = $step->{operation};
+    my $value = $model->$name( @{ $step->{args} // [] }, %{ $step->{kwargs} // {} } );
+    return hexify( $name, $value );
+}
+
+# Results of kind bytes[] become {bytes_hex} objects.
+sub hexify {
+    my ( $name, $value ) = @_;
+    my $op = $Dojo::OP{$name} or return $value;
+    my @bytes = map { $_->{name} } grep { $_->{kind} eq 'bytes[]' } @{ $op->{results} };
+    return $value unless @bytes;
+    my $hex = sub { [ map { { bytes_hex => unpack 'H*', $_ } } @{ $_[0] } ] };
+    return $hex->($value) if @{ $op->{results} } == 1;
+    $value->{$_} = $hex->( $value->{$_} ) for @bytes;
+    return $value;
+}
